@@ -57,6 +57,19 @@ def _make_orchestrator(on_trace):
     return ResearchOrchestrator(on_trace, deep=False)
 
 
+def _clear_run_memory(orch) -> None:
+    """Drop this run's memory so a long-lived process does not grow per run."""
+    session_id = getattr(orch, "session_id", None)
+    if not session_id:
+        return
+    try:
+        from research_system.db.memory import MemoryStore
+
+        MemoryStore.delete_session(session_id)
+    except Exception:  # noqa: BLE001 - cleanup must never break the stream
+        log.warning("could not clear run memory", exc_info=True)
+
+
 def _worker(question: str, token: int, out: "queue.Queue", translator: Translator) -> None:
     """Runs the pipeline off the request thread and always frees its slot."""
 
@@ -65,6 +78,7 @@ def _worker(question: str, token: int, out: "queue.Queue", translator: Translato
         for event in translator.feed(data):
             out.put(event)
 
+    orch = None
     try:
         orch = _make_orchestrator(on_trace)
         _plan, _findings, report, _critique = asyncio.run(orch.run(question))
@@ -96,6 +110,7 @@ def _worker(question: str, token: int, out: "queue.Queue", translator: Translato
             "code": "UPSTREAM_ERROR",
         })
     finally:
+        _clear_run_memory(orch)
         LEDGER.release(token)
         out.put(_DONE)
 

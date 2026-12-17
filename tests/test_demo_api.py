@@ -139,3 +139,43 @@ def test_live_run_with_too_few_sources_returns_error_not_report(client, monkeypa
     assert kinds[-1] == "error" and events[-1]["code"] == "NOT_ENOUGH_SOURCES"
     assert "Not enough sources found" in events[-1]["message"]
     assert not {"sources", "report_meta", "report_delta", "complete"} & set(kinds)
+
+
+def _run_stub(monkeypatch, report, boom=False):
+    import demo_api.app as api
+    from research_system.db import memory as mem
+
+    class Stub:
+        session_id = "run-test-1"
+
+        def __init__(self, on_trace):
+            mem._memory_fallback[self.session_id] = {"plan": {"value": 1}}
+
+        async def run(self, q):
+            if boom:
+                raise RuntimeError("model down")
+            return None, [], report, None
+
+    monkeypatch.setattr(api, "_make_orchestrator", lambda on_trace: Stub(on_trace))
+    return mem
+
+
+def test_worker_clears_run_memory_after_success(client, monkeypatch):
+    ok = ResearchReport(title="T", executive_summary="S",
+                        sections=[ReportSection(heading="B", body_markdown="x")],
+                        all_sources=[_src(i, f"d{i}.example") for i in range(6)])
+    mem = _run_stub(monkeypatch, ok)
+    mem._memory_fallback.clear()
+    r = client.post("/research", json={"question": "How do humanoid robots work?"},
+                    headers={"X-Backend-Secret": "s3cret"})
+    assert _events(r)[-1]["type"] == "complete"
+    assert "run-test-1" not in mem._memory_fallback
+
+
+def test_worker_clears_run_memory_after_failure(client, monkeypatch):
+    mem = _run_stub(monkeypatch, None, boom=True)
+    mem._memory_fallback.clear()
+    r = client.post("/research", json={"question": "How do humanoid robots work?"},
+                    headers={"X-Backend-Secret": "s3cret"})
+    assert _events(r)[-1]["code"] == "UPSTREAM_ERROR"
+    assert "run-test-1" not in mem._memory_fallback
