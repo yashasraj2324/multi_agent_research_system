@@ -136,3 +136,23 @@ def validate_query(raw: str, limits: DemoLimits) -> tuple[bool, str]:
     if len(query) > limits.max_query_chars:
         return False, f"Keep the question under {limits.max_query_chars} characters."
     return True, query
+
+
+MIN_SOURCES = 6
+MIN_DOMAINS = 4
+
+
+def source_shortfall(sources, min_sources: int = MIN_SOURCES, min_domains: int = MIN_DOMAINS):
+    """Return None if the report has enough sources, else (count, distinct_domains)."""
+    from urllib.parse import urlsplit
+
+    urls = {str(getattr(s, "url", "") or "") for s in sources}
+    urls.discard("")
+    domains = set()
+    for u in urls:
+        host = urlsplit(u).netloc.lower()
+        domains.add(host[4:] if host.startswith("www.") else host)
+    domains.discard("")
+    if len(urls) < min_sources or len(domains) < min_domains:
+        return len(urls), len(domains)
+    return None

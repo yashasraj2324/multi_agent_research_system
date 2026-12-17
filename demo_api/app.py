@@ -27,7 +27,7 @@ from fastapi import FastAPI, Header
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from demo.guard import DemoLimits, UsageLedger, validate_query
+from demo.guard import MIN_DOMAINS, MIN_SOURCES, DemoLimits, UsageLedger, source_shortfall, validate_query
 
 from .events import Translator, report_events
 
@@ -70,6 +70,19 @@ def _worker(question: str, token: int, out: "queue.Queue", translator: Translato
         _plan, _findings, report, _critique = asyncio.run(orch.run(question))
         for event in translator.finish():
             out.put(event)
+        short = source_shortfall(report.all_sources)
+        if short is not None:
+            log.warning("run rejected: %d sources, %d domains", *short)
+            out.put({
+                "type": "error",
+                "message": (f"Not enough sources found: the run found {short[0]} source(s) from "
+                            f"{short[1]} site(s), and a report needs at least {MIN_SOURCES} "
+                            f"from {MIN_DOMAINS} different sites."),
+                "counted": True,
+                "nextStep": "Try a more specific question, or open the finished sample report.",
+                "code": "NOT_ENOUGH_SOURCES",
+            })
+            return
         for event in report_events(report):
             out.put(event)
         out.put({"type": "complete", "totalDurationMs": translator.elapsed_ms()})

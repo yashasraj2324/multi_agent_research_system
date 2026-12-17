@@ -99,3 +99,43 @@ def test_daily_cap_applies_across_requests(client):
         assert client.post("/research", json={"question": "a valid question here"}, headers=h).status_code == 200
     r = client.post("/research", json={"question": "a valid question here"}, headers=h)
     assert r.status_code == 503 and r.json()["error"] == "DAILY_CAP"
+
+
+def _src(n, domain):
+    return SourceCitation(id=str(n), title=f"S{n}", url=f"https://{domain}/p{n}")
+
+
+def test_source_shortfall_thresholds():
+    from demo.guard import source_shortfall
+
+    ok = [_src(i, f"d{i % 4}.example") for i in range(6)]
+    assert source_shortfall(ok) is None
+    assert source_shortfall(ok[:5]) == (5, 4)                       # too few sources
+    same_site = [_src(i, "a.example") for i in range(8)]
+    assert source_shortfall(same_site) == (8, 1)                    # too few domains
+    www = [_src(i, "www.a.example" if i % 2 else "a.example") for i in range(8)]
+    assert source_shortfall(www)[1] == 1                            # www. is the same site
+
+
+def test_live_run_with_too_few_sources_returns_error_not_report(client, monkeypatch):
+    import demo_api.app as api
+
+    thin = ResearchReport(title="T", executive_summary="S",
+                          sections=[ReportSection(heading="Body", body_markdown="x")],
+                          all_sources=[_src(1, "a.example"), _src(2, "b.example")])
+
+    class Thin:
+        def __init__(self, on_trace):
+            pass
+
+        async def run(self, q):
+            return None, [], thin, None
+
+    monkeypatch.setattr(api, "_make_orchestrator", lambda on_trace: Thin(on_trace))
+    r = client.post("/research", json={"question": "How do humanoid robots work?"},
+                    headers={"X-Backend-Secret": "s3cret"})
+    events = _events(r)
+    kinds = [e["type"] for e in events]
+    assert kinds[-1] == "error" and events[-1]["code"] == "NOT_ENOUGH_SOURCES"
+    assert "Not enough sources found" in events[-1]["message"]
+    assert not {"sources", "report_meta", "report_delta", "complete"} & set(kinds)
