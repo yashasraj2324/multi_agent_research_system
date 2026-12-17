@@ -48,6 +48,15 @@ def _mark_down() -> None:
     _down_until = time.monotonic() + _cooldown_seconds()
 
 
+class _Skipped(ServerSelectionTimeoutError):
+    """Mongo was not contacted (cooldown). Must not extend the cooldown."""
+
+
+def _note_failure(exc: BaseException) -> None:
+    if not isinstance(exc, _Skipped):
+        _mark_down()
+
+
 def mongo_is_down() -> bool:
     return time.monotonic() < _down_until
 
@@ -55,7 +64,7 @@ def mongo_is_down() -> bool:
 def _coll():
     global _client
     if mongo_is_down():
-        raise ServerSelectionTimeoutError("MongoDB unavailable; retrying after cooldown")
+        raise _Skipped("MongoDB unavailable; retrying after cooldown")
     if _client is None:
         _client = MongoClient(
             os.environ.get("MONGO_URL", "mongodb://localhost:27017"),
@@ -109,16 +118,16 @@ class MemoryStore:
                 _coll().update_one(flt, upd, upsert=True)
             except DuplicateKeyError:  # two writers upserted the same key at once
                 _coll().update_one(flt, upd, upsert=True)
-        except (PyMongoError, ServerSelectionTimeoutError):
-            _mark_down()
+        except (PyMongoError, ServerSelectionTimeoutError) as exc:
+            _note_failure(exc)
             _fallback_session(self.session_id)[key] = {"value": value, "updated_at": now}
 
     def read(self, key: str) -> Any:
         doc = None
         try:
             doc = _coll().find_one({"session_id": self.session_id, "key": key})
-        except (PyMongoError, ServerSelectionTimeoutError):
-            _mark_down()
+        except (PyMongoError, ServerSelectionTimeoutError) as exc:
+            _note_failure(exc)
         if doc is None:
             doc = _fallback_peek(self.session_id).get(key)
         return doc["value"] if doc else None
@@ -131,8 +140,8 @@ class MemoryStore:
                     {"session_id": self.session_id}, projection={"key": 1}
                 ) if "key" in d
             )
-        except (PyMongoError, ServerSelectionTimeoutError):
-            _mark_down()
+        except (PyMongoError, ServerSelectionTimeoutError) as exc:
+            _note_failure(exc)
         return sorted(found)
 
     @staticmethod
@@ -140,8 +149,8 @@ class MemoryStore:
         """Delete all key/value memory entries for a session."""
         try:
             _coll().delete_many({"session_id": session_id})
-        except (PyMongoError, ServerSelectionTimeoutError):
-            _mark_down()
+        except (PyMongoError, ServerSelectionTimeoutError) as exc:
+            _note_failure(exc)
         finally:
             with _fallback_lock:
                 _memory_fallback.pop(session_id, None)

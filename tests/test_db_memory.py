@@ -108,7 +108,7 @@ class KVColl:
 def kv(monkeypatch):
     coll = KVColl()
     monkeypatch.setattr(m, "_coll", lambda: (_ for _ in ()).throw(
-        m.ServerSelectionTimeoutError("cooldown")) if m.mongo_is_down() else coll)
+        m._Skipped("cooldown")) if m.mongo_is_down() else coll)
     monkeypatch.setattr(m, "_down_until", 0.0)
     monkeypatch.setenv("MONGO_RETRY_COOLDOWN_S", "30")
     return coll
@@ -206,3 +206,19 @@ def test_duplicate_key_race_on_upsert_is_retried_once(monkeypatch):
     _use_real_coll(monkeypatch, coll)
     m.MemoryStore("i3").write("a", 1)
     assert ("i3", "a") in coll.docs and state["n"] == 2 and not m.mongo_is_down()
+
+
+def test_calls_skipped_during_cooldown_do_not_extend_it(kv, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: clock[0])
+    store = m.MemoryStore("s3")
+    kv.fail = True
+    store.write("a", 1)                      # failure at t=0 -> cooldown until t=30
+    kv.fail = False
+    for t in (5, 10, 15, 20, 25):            # steady traffic while Mongo is skipped
+        clock[0] = t
+        store.write(f"k{t}", t)
+        store.read("a")
+    clock[0] = 31                            # cooldown must have ended despite the traffic
+    store.write("late", 1)
+    assert ("s3", "late") in kv.docs
