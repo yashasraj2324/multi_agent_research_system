@@ -2,8 +2,9 @@
 
     LLM_PROVIDER=nvidia python -m demo.record_run "question" [--out replay.json]
 
-It prints provider/model, wall-clock time, model requests, 429s, final failures
-and every pipeline error (including structured-output failures). Nothing is
+It prints provider/model, wall-clock time, model requests, 429s, final failures,
+every pipeline error (including structured-output failures) and every warning.
+Nothing is
 mocked. With --out it saves the UI event stream, with the delay before each
 event and a SHA-256 of the events, but only if the run produced a report with
 no pipeline errors. The file is never edited afterwards.
@@ -42,6 +43,7 @@ async def _run(question: str):
 
     translator = Translator()
     errors: list[str] = []
+    warnings: list[str] = []
     out: list[tuple[float, dict]] = []
     t0 = time.monotonic()
 
@@ -52,6 +54,8 @@ async def _run(question: str):
         data = ev.model_dump() if hasattr(ev, "model_dump") else dict(ev)
         if data.get("level") == "error" or data.get("stage") == "error":
             errors.append(f"[{data.get('agent')}] {data.get('message')}")
+        elif data.get("level") in ("warn", "warning"):
+            warnings.append(f"[{data.get('agent')}] {data.get('message')}")
         for e in translator.feed(data):
             push(e)
 
@@ -66,7 +70,7 @@ async def _run(question: str):
         push({"type": "complete", "totalDurationMs": translator.elapsed_ms()})
     except Exception as exc:  # noqa: BLE001 - reported, not hidden
         errors.append(f"run aborted: {type(exc).__name__}: {str(exc)[:300]}")
-    return report, out, errors, time.monotonic() - t0
+    return report, out, errors, warnings, time.monotonic() - t0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -91,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     retry.STATS.reset()
     print(f"provider={provider} model={model}\nquestion={args.question}\nrunning...", flush=True)
 
-    report, out, errors, wall = asyncio.run(_run(args.question))
+    report, out, errors, warnings, wall = asyncio.run(_run(args.question))
     s = retry.STATS
     print(f"\nwall-clock: {wall:.1f}s")
     print(f"model requests (HTTP, incl. retries): {s.requests}")
@@ -100,6 +104,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"pipeline errors: {len(errors)}")
     for e in errors:
         print(f"  - {e}")
+    print(f"pipeline warnings: {len(warnings)}")
+    for w in warnings:
+        print(f"  - {w}")
     if report is not None:
         words = sum(len(sec.body_markdown.split()) for sec in report.sections)
         print(f"report: {report.title!r}, {len(report.sections)} sections, ~{words} words, "
