@@ -13,6 +13,9 @@ class FakeColl:
         self.fail = fail
         self.docs = []
 
+    def create_index(self, *a, **k):
+        pass
+
     def delete_one(self, *a, **k):
         if self.fail:
             raise PyMongoError("boom")
@@ -42,6 +45,10 @@ def make_client(coll):
 
 @pytest.fixture(autouse=True)
 def clean_state(monkeypatch):
+    # Module globals must not leak a fake client or cooldown into other test files.
+    monkeypatch.setattr(m, "_client", None)
+    monkeypatch.setattr(m, "_index_ready", False)
+    monkeypatch.setattr(m, "_down_until", 0.0)
     m._memory_fallback.clear()
     m._session_fallback.clear()
     yield
@@ -136,3 +143,66 @@ def test_data_written_during_outage_stays_visible_after_recovery(kv, monkeypatch
     assert store.keys() == ["after", "during"]
     m.MemoryStore.delete_session("s2")
     assert store.keys() == [] and "s2" not in m._memory_fallback
+
+
+# ---- unique (session_id, key) index -----------------------------------------
+
+class IndexColl(KVColl):
+    def __init__(self, index_error=None):
+        super().__init__()
+        self.indexes = []
+        self.index_error = index_error
+
+    def create_index(self, keys, **kw):
+        self.calls += 1
+        if self.index_error:
+            raise self.index_error
+        self.indexes.append((keys, kw))
+
+
+def _use_real_coll(monkeypatch, coll):
+    class C:
+        def __init__(self, *a, **k):
+            pass
+
+        def __getitem__(self, name):
+            return {"sessions": coll}
+
+    monkeypatch.setattr(m, "MongoClient", C)
+    monkeypatch.setattr(m, "_client", None)
+    monkeypatch.setattr(m, "_index_ready", False)
+    monkeypatch.setattr(m, "_down_until", 0.0)
+
+
+def test_unique_index_created_once(monkeypatch):
+    coll = IndexColl()
+    _use_real_coll(monkeypatch, coll)
+    store = m.MemoryStore("i1")
+    store.write("a", 1)
+    store.write("b", 2)
+    assert coll.indexes == [([("session_id", 1), ("key", 1)],
+                             {"unique": True, "name": "session_key_unique"})]
+
+
+def test_index_build_failure_on_old_duplicates_does_not_disable_mongo(monkeypatch):
+    coll = IndexColl(index_error=m.OperationFailure("E11000 duplicate key"))
+    _use_real_coll(monkeypatch, coll)
+    m.MemoryStore("i2").write("a", 1)
+    assert ("i2", "a") in coll.docs and not m.mongo_is_down()
+
+
+def test_duplicate_key_race_on_upsert_is_retried_once(monkeypatch):
+    coll = IndexColl()
+    real = coll.update_one
+    state = {"n": 0}
+
+    def flaky(flt, upd, upsert=False):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise m.DuplicateKeyError("race")
+        return real(flt, upd, upsert)
+
+    coll.update_one = flaky
+    _use_real_coll(monkeypatch, coll)
+    m.MemoryStore("i3").write("a", 1)
+    assert ("i3", "a") in coll.docs and state["n"] == 2 and not m.mongo_is_down()

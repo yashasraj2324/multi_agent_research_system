@@ -13,18 +13,22 @@ with the plan + original query; subagents can pull them back via a
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
-from pymongo.errors import PyMongoError, ServerSelectionTimeoutError
+from pymongo.errors import DuplicateKeyError, OperationFailure, PyMongoError, ServerSelectionTimeoutError
 from pymongo import MongoClient
 from pydantic import BaseModel, Field
 
 
+log = logging.getLogger("research_system.memory")
+
 _client: MongoClient | None = None
+_index_ready = False
 _down_until = 0.0  # monotonic time before which Mongo is skipped after a failure
 _memory_fallback: dict[str, dict[str, dict[str, Any]]] = {}
 _session_fallback: dict[str, "ResearchSession"] = {}
@@ -58,7 +62,21 @@ def _coll():
             serverSelectionTimeoutMS=1000,
         )
     db = _client[os.environ.get("DB_NAME", "research_agents")]
-    return db["sessions"]
+    coll = db["sessions"]
+    _ensure_index(coll)
+    return coll
+
+
+def _ensure_index(coll) -> None:
+    """One unique (session_id, key) index: fast lookups and no duplicate upserts."""
+    global _index_ready
+    if _index_ready:
+        return
+    try:
+        coll.create_index([("session_id", 1), ("key", 1)], unique=True, name="session_key_unique")
+    except OperationFailure as exc:  # e.g. old duplicates block the build; still usable
+        log.warning("could not create unique index on sessions: %s", exc)
+    _index_ready = True  # connection errors propagate and are retried after the cooldown
 
 
 def _fallback_session(session_id: str) -> dict[str, dict[str, Any]]:
@@ -84,12 +102,13 @@ class MemoryStore:
 
     def write(self, key: str, value: Any) -> None:
         now = datetime.now(timezone.utc).isoformat()
+        flt = {"session_id": self.session_id, "key": key}
+        upd = {"$set": {"value": value, "updated_at": now}}
         try:
-            _coll().update_one(
-                {"session_id": self.session_id, "key": key},
-                {"$set": {"value": value, "updated_at": now}},
-                upsert=True,
-            )
+            try:
+                _coll().update_one(flt, upd, upsert=True)
+            except DuplicateKeyError:  # two writers upserted the same key at once
+                _coll().update_one(flt, upd, upsert=True)
         except (PyMongoError, ServerSelectionTimeoutError):
             _mark_down()
             _fallback_session(self.session_id)[key] = {"value": value, "updated_at": now}
@@ -123,8 +142,9 @@ class MemoryStore:
             _coll().delete_many({"session_id": session_id})
         except (PyMongoError, ServerSelectionTimeoutError):
             _mark_down()
-        with _fallback_lock:
-            _memory_fallback.pop(session_id, None)
+        finally:
+            with _fallback_lock:
+                _memory_fallback.pop(session_id, None)
 
 
 class ResearchSession(BaseModel):
