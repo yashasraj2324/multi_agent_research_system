@@ -13,6 +13,7 @@ with the plan + original query; subagents can pull them back via a
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import threading
@@ -61,17 +62,46 @@ def mongo_is_down() -> bool:
     return time.monotonic() < _down_until
 
 
-def _coll():
+def mongo_url() -> str | None:
+    """The one rule for using Mongo: only when MONGO_URL is set (and non-empty)."""
+    value = (os.environ.get("MONGO_URL") or "").strip()
+    return value or None
+
+
+def _get_client() -> MongoClient:
+    """One shared MongoClient for the process (it pools connections itself)."""
     global _client
+    url = mongo_url()
+    if url is None:
+        raise _Skipped("MONGO_URL is not set; using in-process memory")
     if mongo_is_down():
         raise _Skipped("MongoDB unavailable; retrying after cooldown")
     if _client is None:
-        _client = MongoClient(
-            os.environ.get("MONGO_URL", "mongodb://localhost:27017"),
-            serverSelectionTimeoutMS=1000,
-        )
-    db = _client[os.environ.get("DB_NAME", "research_agents")]
-    coll = db["sessions"]
+        _client = MongoClient(url, serverSelectionTimeoutMS=1000)
+    return _client
+
+
+def close_mongo() -> None:
+    """Close the shared client; the next use opens a fresh one."""
+    global _client, _index_ready
+    client, _client = _client, None
+    _index_ready = False
+    if client is not None:
+        try:
+            client.close()
+        except PyMongoError:
+            pass
+
+
+atexit.register(close_mongo)
+
+
+def _db():
+    return _get_client()[os.environ.get("DB_NAME", "research_agents")]
+
+
+def _coll():
+    coll = _db()["sessions"]
     _ensure_index(coll)
     return coll
 
@@ -195,20 +225,19 @@ class SessionManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()  # always present: the in-memory fallback needs it
-        self._use_mongodb = os.environ.get("MONGO_URL") is not None
+        self._use_mongodb = mongo_url() is not None
         if self._use_mongodb:
             try:
-                self._client = MongoClient(
-                    os.environ.get("MONGO_URL", "mongodb://localhost:27017"),
-                    serverSelectionTimeoutMS=1000,
-                )
-                self._client.admin.command("ping")
-                self._db = self._client[
-                    os.environ.get("DB_NAME", "research_agents")
-                ]
-                self._collection = self._db["chat_sessions"]
-            except (PyMongoError, ServerSelectionTimeoutError):
+                client = _get_client()
+                client.admin.command("ping")
+                self._collection = _db()["chat_sessions"]
+            except (PyMongoError, ServerSelectionTimeoutError) as exc:
+                _note_failure(exc)
                 self._use_mongodb = False
+
+    def close(self) -> None:
+        """Close the shared Mongo connection (it is reopened on next use)."""
+        close_mongo()
 
     def _get_collection(self):
         """Get MongoDB collection, ensuring it's initialized."""

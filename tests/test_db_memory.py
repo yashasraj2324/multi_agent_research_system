@@ -37,6 +37,9 @@ def make_client(coll):
         def __init__(self, *a, **k):
             pass
 
+        def close(self):
+            pass
+
         def __getitem__(self, name):
             return {"chat_sessions": coll, "sessions": coll}
 
@@ -103,6 +106,9 @@ class KVColl:
         for k in [k for k in self.docs if k[0] == flt["session_id"]]:
             del self.docs[k]
 
+    def delete_one(self, flt):
+        self._check()
+
 
 @pytest.fixture
 def kv(monkeypatch):
@@ -168,6 +174,10 @@ def _use_real_coll(monkeypatch, coll):
         def __getitem__(self, name):
             return {"sessions": coll}
 
+        def close(self):
+            pass
+
+    monkeypatch.setenv("MONGO_URL", "mongodb://mock")
     monkeypatch.setattr(m, "MongoClient", C)
     monkeypatch.setattr(m, "_client", None)
     monkeypatch.setattr(m, "_index_ready", False)
@@ -222,3 +232,51 @@ def test_calls_skipped_during_cooldown_do_not_extend_it(kv, monkeypatch):
     clock[0] = 31                            # cooldown must have ended despite the traffic
     store.write("late", 1)
     assert ("s3", "late") in kv.docs
+
+
+# ---- one MONGO_URL rule, shared client, closing -------------------------------
+
+def test_without_mongo_url_nothing_connects_and_memory_still_works(monkeypatch):
+    monkeypatch.delenv("MONGO_URL", raising=False)
+
+    def boom(*a, **k):
+        raise AssertionError("MongoClient must not be created without MONGO_URL")
+
+    monkeypatch.setattr(m, "MongoClient", boom)
+    store = m.MemoryStore("u1")
+    store.write("a", 1)
+    assert store.read("a") == 1 and store.keys() == ["a"]
+    assert m.SessionManager()._use_mongodb is False   # same rule for both classes
+    assert not m.mongo_is_down()                       # "not configured" is not an outage
+    m.MemoryStore.delete_session("u1")
+
+
+def test_empty_mongo_url_counts_as_unset(monkeypatch):
+    monkeypatch.setenv("MONGO_URL", "  ")
+    assert m.mongo_url() is None and m.SessionManager()._use_mongodb is False
+
+
+def test_one_shared_client_is_closed_once(monkeypatch):
+    made, closed = [], []
+
+    class C:
+        admin = FakeAdmin()
+
+        def __init__(self, *a, **k):
+            made.append(self)
+
+        def __getitem__(self, name):
+            return {"sessions": IndexColl(), "chat_sessions": IndexColl()}
+
+        def close(self):
+            closed.append(self)
+
+    monkeypatch.setenv("MONGO_URL", "mongodb://mock")
+    monkeypatch.setattr(m, "MongoClient", C)
+    m.MemoryStore("c1").write("a", 1)
+    m.SessionManager(); m.SessionManager(); m.delete_session("c1")
+    assert len(made) == 1                      # MemoryStore and every SessionManager share it
+    m.SessionManager().close()
+    assert closed == made and m._client is None
+    m.MemoryStore("c1").write("b", 2)          # reopens on demand
+    assert len(made) == 2
