@@ -3,6 +3,7 @@ Lightweight vector store wrapper for semantic search with Chroma Cloud.
 Stores embeddings with metadata and session scoping.
 """
 
+import hashlib
 import importlib.util
 import threading
 from typing import List, Dict, Any, Optional
@@ -10,6 +11,14 @@ import chromadb
 from chromadb.utils import embedding_functions
 
 from ..core.config import config
+
+
+def chunk_id(session_id: str, chunk: str) -> str:
+    """Stable ID from the content, so re-indexing the same chunk is idempotent.
+
+    (Python's built-in hash() is randomised per process and gave duplicates.)
+    """
+    return f"{session_id}_{hashlib.sha256(chunk.encode('utf-8')).hexdigest()[:24]}"
 
 
 class VectorStore:
@@ -59,8 +68,13 @@ class VectorStore:
         documents = []
         metadatas = []
         ids = []
+        seen: set[str] = set()
 
-        for idx, chunk in enumerate(chunks):
+        for chunk in chunks:
+            cid = chunk_id(session_id, chunk)
+            if cid in seen:  # identical chunk twice in one batch
+                continue
+            seen.add(cid)
             # Include session_id in chunk metadata
             # Normalize metadata values to be compatible with Chroma
             doc_metadata = {}
@@ -75,11 +89,10 @@ class VectorStore:
 
             documents.append(chunk)
             metadatas.append(doc_metadata)
-            # Create a unique ID for each chunk insertion
-            ids.append(f"{session_id}_{hash(chunk)}_{idx}")
+            ids.append(cid)
 
-        # Batch insert into Chroma (embeddings calculated automatically via embedding_function)
-        self.collection.add(
+        # Upsert so repeated indexing of the same content does not create duplicates
+        self.collection.upsert(
             documents=documents,
             metadatas=metadatas,
             ids=ids
