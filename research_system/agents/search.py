@@ -70,6 +70,11 @@ def register_shared_agent_tools(agent: Agent[Any, Any]) -> None:
             state.write_to_memory(memory)
         return f"Wrote content to scratchpad section '{section_name}'."
 
+    from ..db.vector import get_vector_store, semantic_available
+
+    if not semantic_available():
+        return  # optional dependency missing: do not offer a tool that always fails
+
     @agent.tool
     def semantic_search_memory(ctx: RunContext[Any], query: str) -> str:
         """Search the session's semantic memory for relevant content."""
@@ -78,10 +83,7 @@ def register_shared_agent_tools(agent: Agent[Any, Any]) -> None:
         session_id = getattr(memory, "session_id", None) if memory is not None else None
 
         try:
-            from ..db.vector import VectorStore
-
-            vector_store = VectorStore()
-            results = vector_store.similarity_search(query, k=3, session_id=session_id)
+            results = get_vector_store().similarity_search(query, k=3, session_id=session_id)
         except Exception as exc:  # noqa: BLE001
             return f"Semantic memory search unavailable: {exc}"
 

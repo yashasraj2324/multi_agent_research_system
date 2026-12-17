@@ -335,10 +335,12 @@ class ResearchOrchestrator:
                 f"Quality notes: {'; '.join(report.quality_notes)}"
             )
 
-        try:
-            from .db.vector import VectorStore
+        from .db.vector import get_vector_store, semantic_available
 
-            VectorStore().add_chunks(
+        if not semantic_available():
+            return  # the "Semantic memory disabled" warning is emitted at the start of run()
+        try:
+            get_vector_store().add_chunks(
                 self.session_id,
                 chunks,
                 {"kind": "research_context", "query": query},
@@ -624,6 +626,11 @@ class ResearchOrchestrator:
         self, query: str
     ) -> tuple[ResearchPlan, list[SubagentFinding], ResearchReport, Critique | None]:
         tool = TavilySearchTool()
+
+        from .db.vector import SEMANTIC_DISABLED_MESSAGE, semantic_available
+
+        if not semantic_available():
+            self._emit("Memory", "semantic", SEMANTIC_DISABLED_MESSAGE, level="warn")
 
         self.memory.write("original_query", query)
         self.memory.write("mode", "deep" if self.deep else "standard")

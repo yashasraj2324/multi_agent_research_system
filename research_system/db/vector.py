@@ -3,6 +3,8 @@ Lightweight vector store wrapper for semantic search with Chroma Cloud.
 Stores embeddings with metadata and session scoping.
 """
 
+import importlib.util
+import threading
 from typing import List, Dict, Any, Optional
 import chromadb
 from chromadb.utils import embedding_functions
@@ -118,3 +120,25 @@ class VectorStore:
                 })
 
         return formatted_results
+
+
+SEMANTIC_DISABLED_MESSAGE = (
+    "Semantic memory disabled: the optional 'sentence_transformers' package is not installed."
+)
+
+_store: "VectorStore | None" = None
+_store_lock = threading.Lock()
+
+
+def semantic_available() -> bool:
+    """True when the optional embedding dependency can be imported."""
+    return importlib.util.find_spec("sentence_transformers") is not None
+
+
+def get_vector_store() -> VectorStore:
+    """Build the VectorStore once and reuse it (loading the embedder is expensive)."""
+    global _store
+    with _store_lock:
+        if _store is None:
+            _store = VectorStore()
+        return _store
