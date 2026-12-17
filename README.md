@@ -86,6 +86,16 @@ docker run --rm -p 3000:3000 --env-file .env deep-research
 4. The final report will be displayed with proper markdown formatting and inline citations.
 5. Follow-up chat messages are routed by an intent router (answer from saved context, run a targeted gap-filling search, consolidate a report, or start a full run).
 
+## Public demo API
+
+`demo_api/` is a small FastAPI service that runs the same pipeline and streams its progress as server-sent events, so a web front end can show a live run. It exists for the public demo; the Streamlit app above is unchanged.
+
+- `POST /research` needs the `X-Backend-Secret` header (`BACKEND_SECRET`). It runs one standard-mode report at a time and enforces a daily report cap in memory (`DEMO_DAILY_REPORTS`, default 15), so the counter resets when the process restarts. It sets `MAX_SUBAGENTS=3` and `MAX_SEARCH_RESULTS_PER_AGENT=4` unless you set them.
+- `GET /health` reports whether the service is up and how many runs are left today.
+- `DEMO_FAKE=1` swaps in a keyless stand-in pipeline that replays `output/sample_report.md`. It is for testing the web app and does not answer the question you ask.
+- Run: `pip install -r demo_api/requirements.txt`, then `BACKEND_SECRET=... uvicorn demo_api.app:app --port 8000`.
+- Deployment steps (Hugging Face Space and Vercel): see `DEPLOY.md`.
+
 ## Project Structure
 
 - `streamlit_app.py`: The frontend UI and live agent trace viewer.
