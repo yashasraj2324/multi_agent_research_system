@@ -62,3 +62,77 @@ def test_delete_session_survives_mongo_error_after_connecting(monkeypatch):
 def test_session_manager_has_lock_in_every_mode(monkeypatch):
     monkeypatch.delenv("MONGO_URL", raising=False)
     assert hasattr(m.SessionManager(), "_lock")
+
+
+# ---- MemoryStore: cooldown retry instead of a permanent shutoff -------------
+
+class KVColl:
+    """Tiny in-memory Mongo collection for (session_id, key) documents."""
+
+    def __init__(self):
+        self.docs = {}
+        self.fail = False
+        self.calls = 0
+
+    def _check(self):
+        self.calls += 1
+        if self.fail:
+            raise PyMongoError("down")
+
+    def update_one(self, flt, upd, upsert=False):
+        self._check()
+        self.docs[(flt["session_id"], flt["key"])] = {"key": flt["key"], **upd["$set"]}
+
+    def find_one(self, flt):
+        self._check()
+        return self.docs.get((flt["session_id"], flt["key"]))
+
+    def find(self, flt, projection=None):
+        self._check()
+        return [d for (sid, _), d in self.docs.items() if sid == flt["session_id"]]
+
+    def delete_many(self, flt):
+        self._check()
+        for k in [k for k in self.docs if k[0] == flt["session_id"]]:
+            del self.docs[k]
+
+
+@pytest.fixture
+def kv(monkeypatch):
+    coll = KVColl()
+    monkeypatch.setattr(m, "_coll", lambda: (_ for _ in ()).throw(
+        m.ServerSelectionTimeoutError("cooldown")) if m.mongo_is_down() else coll)
+    monkeypatch.setattr(m, "_down_until", 0.0)
+    monkeypatch.setenv("MONGO_RETRY_COOLDOWN_S", "30")
+    return coll
+
+
+def test_failure_pauses_mongo_then_it_is_retried(kv, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: clock[0])
+    store = m.MemoryStore("s")
+    kv.fail = True
+    store.write("a", 1)                       # Mongo fails -> fallback, cooldown starts
+    assert m.mongo_is_down()
+    kv.fail = False
+    calls = kv.calls
+    store.write("b", 2)                       # during cooldown Mongo is not touched
+    assert kv.calls == calls and store.read("b") == 2
+    clock[0] += 31                            # cooldown over: Mongo is used again
+    store.write("c", 3)
+    assert ("s", "c") in kv.docs and not m.mongo_is_down()
+
+
+def test_data_written_during_outage_stays_visible_after_recovery(kv, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: clock[0])
+    store = m.MemoryStore("s2")
+    kv.fail = True
+    store.write("during", "x")
+    kv.fail = False
+    clock[0] += 31
+    store.write("after", "y")
+    assert store.read("during") == "x" and store.read("after") == "y"
+    assert store.keys() == ["after", "during"]
+    m.MemoryStore.delete_session("s2")
+    assert store.keys() == [] and "s2" not in m._memory_fallback

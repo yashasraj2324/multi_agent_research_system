@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
@@ -24,16 +25,33 @@ from pydantic import BaseModel, Field
 
 
 _client: MongoClient | None = None
-_mongo_disabled = False
+_down_until = 0.0  # monotonic time before which Mongo is skipped after a failure
 _memory_fallback: dict[str, dict[str, dict[str, Any]]] = {}
 _session_fallback: dict[str, "ResearchSession"] = {}
 _fallback_lock = threading.Lock()
 
 
+def _cooldown_seconds() -> float:
+    try:
+        return max(0.0, float(os.environ.get("MONGO_RETRY_COOLDOWN_S", "30")))
+    except ValueError:
+        return 30.0
+
+
+def _mark_down() -> None:
+    """Skip Mongo for a while after a failure, then try it again (no permanent shutoff)."""
+    global _down_until
+    _down_until = time.monotonic() + _cooldown_seconds()
+
+
+def mongo_is_down() -> bool:
+    return time.monotonic() < _down_until
+
+
 def _coll():
     global _client
-    if _mongo_disabled:
-        raise ServerSelectionTimeoutError("MongoDB disabled after connection failure")
+    if mongo_is_down():
+        raise ServerSelectionTimeoutError("MongoDB unavailable; retrying after cooldown")
     if _client is None:
         _client = MongoClient(
             os.environ.get("MONGO_URL", "mongodb://localhost:27017"),
@@ -48,14 +66,23 @@ def _fallback_session(session_id: str) -> dict[str, dict[str, Any]]:
         return _memory_fallback.setdefault(session_id, {})
 
 
+def _fallback_peek(session_id: str) -> dict[str, dict[str, Any]]:
+    """Read-only view: never creates an entry, so reads cannot grow the fallback."""
+    with _fallback_lock:
+        return dict(_memory_fallback.get(session_id, {}))
+
+
 class MemoryStore:
-    """Per-session key/value memory. All ops are cheap Mongo upserts."""
+    """Per-session key/value memory. Mongo upserts, with an in-process fallback.
+
+    While Mongo is unreachable, writes go to the fallback. Reads and key listings
+    consult both, so data written during an outage stays visible after Mongo returns.
+    """
 
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
 
     def write(self, key: str, value: Any) -> None:
-        global _mongo_disabled
         now = datetime.now(timezone.utc).isoformat()
         try:
             _coll().update_one(
@@ -64,41 +91,38 @@ class MemoryStore:
                 upsert=True,
             )
         except (PyMongoError, ServerSelectionTimeoutError):
-            _mongo_disabled = True
-            _fallback_session(self.session_id)[key] = {
-                "value": value,
-                "updated_at": now,
-            }
+            _mark_down()
+            _fallback_session(self.session_id)[key] = {"value": value, "updated_at": now}
 
     def read(self, key: str) -> Any:
-        global _mongo_disabled
+        doc = None
         try:
             doc = _coll().find_one({"session_id": self.session_id, "key": key})
         except (PyMongoError, ServerSelectionTimeoutError):
-            _mongo_disabled = True
-            doc = _fallback_session(self.session_id).get(key)
+            _mark_down()
+        if doc is None:
+            doc = _fallback_peek(self.session_id).get(key)
         return doc["value"] if doc else None
 
     def keys(self) -> list[str]:
-        global _mongo_disabled
+        found: set[str] = set(_fallback_peek(self.session_id))
         try:
-            return sorted(
+            found.update(
                 d["key"] for d in _coll().find(
                     {"session_id": self.session_id}, projection={"key": 1}
                 ) if "key" in d
             )
         except (PyMongoError, ServerSelectionTimeoutError):
-            _mongo_disabled = True
-            return sorted(_fallback_session(self.session_id).keys())
+            _mark_down()
+        return sorted(found)
 
     @staticmethod
     def delete_session(session_id: str) -> None:
         """Delete all key/value memory entries for a session."""
-        global _mongo_disabled
         try:
             _coll().delete_many({"session_id": session_id})
         except (PyMongoError, ServerSelectionTimeoutError):
-            _mongo_disabled = True
+            _mark_down()
         with _fallback_lock:
             _memory_fallback.pop(session_id, None)
 
