@@ -141,6 +141,7 @@ class SessionManager:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()  # always present: the in-memory fallback needs it
         self._use_mongodb = os.environ.get("MONGO_URL") is not None
         if self._use_mongodb:
             try:
@@ -155,9 +156,6 @@ class SessionManager:
                 self._collection = self._db["chat_sessions"]
             except (PyMongoError, ServerSelectionTimeoutError):
                 self._use_mongodb = False
-                self._lock = threading.Lock()
-        else:
-            self._lock = threading.Lock()
 
     def _get_collection(self):
         """Get MongoDB collection, ensuring it's initialized."""
